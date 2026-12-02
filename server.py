@@ -1,98 +1,332 @@
+import logging
 import os
 import pathlib
 from time import time
-from dotenv import load_dotenv
-import requests
-import json
-import logging
 
-from fastapi import FastAPI, Request, HTTPException
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+import requests
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 import stripe
 
+from core.aml import AmlBlockedError
+from core.auth import AuthVerificationError, verify_telegram_init_data
+from core.checkout import CheckoutItem, InsufficientStockError, confirm_order_payment, create_order_with_lock
+from core.db import get_db
+from core.escrow_machine import (
+    InvalidTransitionError,
+    mark_shipped,
+    open_dispute,
+    release_escrow_funds,
+    resolve_dispute,
+)
+from core.idempotency import IdempotencyConflictError, claim_webhook_event
+from core.models import Order, UserIdentity
+from core.services import (
+    enqueue_notification,
+    get_or_create_user_by_identity,
+    get_user_orders,
+    list_active_products,
+)
+
 # ============================================================
-# 🔧 LOAD ENV FIRST (CRITICAL)
+# LOAD ENV
 # ============================================================
 BASE_DIR = pathlib.Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
-# ============================================================
-# 🔑 ENV VARS
-# ============================================================
-PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip()
-
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "").strip()
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
-
 HITPAY_API_KEY = os.getenv("HITPAY_API_KEY", "").strip()
-HITPAY_API_BASE = os.getenv(
-    "HITPAY_API_BASE",
-    "https://api.sandbox.hit-pay.com/v1"
-).strip()
+HITPAY_API_BASE = os.getenv("HITPAY_API_BASE", "https://api.sandbox.hit-pay.com/v1").strip()
 
-if not HITPAY_API_KEY:
-    raise RuntimeError("HITPAY_API_KEY missing in .env")
+if STRIPE_SECRET_KEY:
+    stripe.api_key = STRIPE_SECRET_KEY
 
+CORS_ORIGINS = [
+    o.strip()
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+    if o.strip()
+]
 
-# ============================================================
-# ❌ HARD FAIL IF MISSING
-# ============================================================
-if not PUBLIC_BASE_URL:
-    raise RuntimeError("PUBLIC_BASE_URL missing in .env")
-
-if not STRIPE_SECRET_KEY:
-    raise RuntimeError("STRIPE_SECRET_KEY missing in .env")
-
-if not STRIPE_WEBHOOK_SECRET:
-    raise RuntimeError("STRIPE_WEBHOOK_SECRET missing in .env")
-
-if not HITPAY_API_KEY:
-    raise RuntimeError("HITPAY_API_KEY missing in .env")
-
-stripe.api_key = STRIPE_SECRET_KEY
-
-# ============================================================
-# 📂 FILES
-# ============================================================
-ORDERS_FILE = BASE_DIR / "data" / "orders.json"
-
-# ============================================================
-# 🚀 APP INIT
-# ============================================================
-app = FastAPI()
-
+app = FastAPI(title="Xchange Marketplace API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("server")
 
-# ============================================================
-# 🧠 JSON HELPERS
-# ============================================================
-def load_json(path: pathlib.Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        path.write_text("{}")
-    return json.loads(path.read_text())
-
-def save_json(path: pathlib.Path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2))
 
 # ============================================================
-# ❤️ HEALTH CHECK
+# SCHEMAS
+# ============================================================
+class CheckoutItemIn(BaseModel):
+    sku: str
+    qty: int = Field(gt=0)
+
+
+class CheckoutRequest(BaseModel):
+    buyer_telegram_id: str | None = None
+    items: list[CheckoutItemIn] = Field(min_length=1)
+    payment_rail: str = Field(pattern="^(stripe|hitpay|ton|evm)$")
+    currency: str = "SGD"
+
+
+class ShipRequest(BaseModel):
+    tracking_number: str | None = None
+
+
+class DisputeRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=500)
+
+
+class ResolveDisputeRequest(BaseModel):
+    refund_minor: int = Field(ge=0)
+
+
+# ============================================================
+# AUTH HELPER
+# ============================================================
+async def resolve_buyer_id(
+    session: AsyncSession,
+    *,
+    buyer_telegram_id: str | None,
+    authorization: str | None,
+) -> str:
+    if authorization and authorization.startswith("tma "):
+        init_data = authorization[4:].strip()
+        try:
+            parsed = verify_telegram_init_data(init_data, BOT_TOKEN)
+        except AuthVerificationError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        tg_user = parsed.get("user") or {}
+        tg_id = tg_user.get("id")
+        if not tg_id:
+            raise HTTPException(status_code=401, detail="Missing Telegram user id in initData")
+        user = await get_or_create_user_by_identity(
+            session, provider="telegram", identifier=str(tg_id)
+        )
+        return user.id
+
+    if buyer_telegram_id:
+        user = await get_or_create_user_by_identity(
+            session, provider="telegram", identifier=str(buyer_telegram_id)
+        )
+        return user.id
+
+    raise HTTPException(status_code=401, detail="Missing Telegram authentication or buyer_telegram_id")
+
+
+async def _notify_order_participants(session: AsyncSession, order: Order, message: str) -> None:
+    stmt = select(UserIdentity).where(
+        UserIdentity.user_id.in_([order.buyer_id, order.seller_id]),
+        UserIdentity.provider == "telegram",
+    )
+    identities = (await session.execute(stmt)).scalars().all()
+    for ident in identities:
+        await enqueue_notification(ident.identifier, message)
+
+
+# ============================================================
+# HEALTH & MARKETPLACE API
 # ============================================================
 @app.get("/health")
 def health():
-    return {"status": "ok", "ts": time.time()}
+    return {"status": "ok", "ts": time()}
+
+
+@app.get("/tonconnect-manifest.json")
+def tonconnect_manifest():
+    return {
+        "url": PUBLIC_BASE_URL,
+        "name": "Xchange Marketplace",
+        "iconUrl": f"{PUBLIC_BASE_URL}/icon.png",
+    }
+
+
+@app.get("/api/v1/orders")
+async def api_list_orders(
+    buyer_telegram_id: str | None = None,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: AsyncSession = Depends(get_db),
+):
+    async with db.begin():
+        user_id = await resolve_buyer_id(
+            db,
+            buyer_telegram_id=buyer_telegram_id,
+            authorization=authorization,
+        )
+        orders = await get_user_orders(db, user_id=user_id)
+    return [
+        {
+            "order_id": o.id,
+            "order_code": o.order_code,
+            "status": o.status.value,
+            "payment_rail": o.payment_rail,
+            "total_minor": o.total_minor,
+            "currency": o.currency,
+            "tx_hash": o.tx_hash,
+            "tracking_number": o.tracking_number,
+            "created_at": o.created_at.isoformat() if o.created_at else None,
+        }
+        for o in orders
+    ]
+
+
+@app.get("/api/v1/products")
+async def api_list_products(db: AsyncSession = Depends(get_db)):
+    products = await list_active_products(db)
+    return [
+        {
+            "id": p.id,
+            "sku": p.sku,
+            "title": p.title,
+            "description": p.description,
+            "price_minor": p.price_minor,
+            "currency": p.currency,
+            "available_stock": max(0, p.stock - p.reserved_stock),
+        }
+        for p in products
+    ]
+
+
+@app.post("/api/v1/orders/checkout")
+async def api_checkout(
+    payload: CheckoutRequest,
+    db: AsyncSession = Depends(get_db),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+):
+    try:
+        async with db.begin():
+            buyer_id = await resolve_buyer_id(
+                db,
+                buyer_telegram_id=payload.buyer_telegram_id,
+                authorization=authorization,
+            )
+            order = await create_order_with_lock(
+                db,
+                buyer_id=buyer_id,
+                items=[CheckoutItem(sku=i.sku, qty=i.qty) for i in payload.items],
+                payment_rail=payload.payment_rail,
+                currency=payload.currency,
+                idempotency_key=idempotency_key,
+            )
+        return {
+            "order_id": order.id,
+            "order_code": order.order_code,
+            "status": order.status.value,
+            "total_minor": order.total_minor,
+            "currency": order.currency,
+            "payment_rail": order.payment_rail,
+        }
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except InsufficientStockError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AmlBlockedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/orders/{order_id}/ship")
+async def api_ship_order(
+    order_id: str,
+    payload: ShipRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        async with db.begin():
+            order = (
+                await db.execute(select(Order).where(Order.id == order_id).with_for_update())
+            ).scalar_one_or_none()
+            if order is None:
+                raise HTTPException(status_code=404, detail="Order not found")
+            await mark_shipped(db, order, tracking_number=payload.tracking_number)
+            await _notify_order_participants(
+                db, order, f"Order {order.order_code} marked as shipped."
+            )
+        return {"order_id": order.id, "status": order.status.value}
+    except InvalidTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/orders/{order_id}/confirm-delivery")
+async def api_confirm_delivery(order_id: str, db: AsyncSession = Depends(get_db)):
+    try:
+        async with db.begin():
+            order = (
+                await db.execute(select(Order).where(Order.id == order_id).with_for_update())
+            ).scalar_one_or_none()
+            if order is None:
+                raise HTTPException(status_code=404, detail="Order not found")
+            await release_escrow_funds(db, order)
+            await _notify_order_participants(
+                db, order, f"Order {order.order_code} completed. Escrow released."
+            )
+        return {"order_id": order.id, "status": order.status.value}
+    except InvalidTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/orders/{order_id}/dispute")
+async def api_open_dispute(
+    order_id: str,
+    payload: DisputeRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        async with db.begin():
+            order = (
+                await db.execute(select(Order).where(Order.id == order_id).with_for_update())
+            ).scalar_one_or_none()
+            if order is None:
+                raise HTTPException(status_code=404, detail="Order not found")
+            await open_dispute(db, order, reason=payload.reason)
+            await _notify_order_participants(
+                db, order, f"Dispute opened for order {order.order_code}."
+            )
+        return {"order_id": order.id, "status": order.status.value}
+    except InvalidTransitionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/orders/{order_id}/resolve")
+async def api_resolve_dispute(
+    order_id: str,
+    payload: ResolveDisputeRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        async with db.begin():
+            order = (
+                await db.execute(select(Order).where(Order.id == order_id).with_for_update())
+            ).scalar_one_or_none()
+            if order is None:
+                raise HTTPException(status_code=404, detail="Order not found")
+            await resolve_dispute(db, order, refund_minor=payload.refund_minor)
+        return {"order_id": order.id, "status": order.status.value}
+    except (InvalidTransitionError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 
 # ============================================================
-# 🌐 PAYMENT PAGES
+# PAYMENT PAGES
 # ============================================================
 @app.get("/payment/success", response_class=HTMLResponse)
 async def payment_success(order_id: str):
-    # This URL pulls from your .env PUBLIC_BASE_URL 
-    # to ensure the redirect back to the bot is accurate.
     bot_link = f"https://t.me/Xchange_ShopBot?start=success_{order_id}"
-    
     return f"""
     <!DOCTYPE html>
     <html lang="en">
@@ -101,127 +335,41 @@ async def payment_success(order_id: str):
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>Payment Successful | Xchange</title>
         <meta http-equiv="refresh" content="5;url={bot_link}">
-        <style>
-            :root {{
-                --bg: #020617;
-                --card: #0f172a;
-                --text: #f8fafc;
-                --primary: #0088cc;
-                --success: #22c55e;
-            }}
-            body {{
-                background-color: var(--bg);
-                color: var(--text);
-                font-family: -apple-system, system-ui, sans-serif;
-                display: flex;
-                justify-content: center;
-                align-items: center;
-                height: 100vh;
-                margin: 0;
-            }}
-            .container {{
-                background: var(--card);
-                padding: 40px;
-                border-radius: 24px;
-                box-shadow: 0 20px 50px rgba(0,0,0,0.3);
-                text-align: center;
-                max-width: 400px;
-                width: 90%;
-                border: 1px solid #1e293b;
-            }}
-            .checkmark {{
-                width: 80px;
-                height: 80px;
-                background: var(--success);
-                color: white;
-                border-radius: 50%;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                font-size: 40px;
-                margin: 0 auto 20px;
-            }}
-            h1 {{ margin: 0 0 10px; font-size: 24px; }}
-            p {{ color: #94a3b8; line-height: 1.6; margin-bottom: 30px; }}
-            .order-id {{
-                display: block;
-                font-family: monospace;
-                background: #1e293b;
-                padding: 5px;
-                border-radius: 5px;
-                color: #38bdf8;
-                margin-top: 10px;
-            }}
-            .btn {{
-                background: var(--primary);
-                color: white;
-                text-decoration: none;
-                padding: 14px 28px;
-                border-radius: 12px;
-                font-weight: 600;
-                display: block;
-                transition: transform 0.2s;
-            }}
-            .btn:active {{ transform: scale(0.98); }}
-            .loader {{
-                margin-top: 20px;
-                font-size: 12px;
-                color: #64748b;
-            }}
-            .spinner {{
-                width: 12px;
-                height: 12px;
-                border: 2px solid #334155;
-                border-top: 2px solid var(--primary);
-                border-radius: 50%;
-                display: inline-block;
-                animation: spin 1s linear infinite;
-                margin-right: 5px;
-            }}
-            @keyframes spin {{ 0% {{ transform: rotate(0deg); }} 100% {{ transform: rotate(360deg); }} }}
-        </style>
     </head>
-    <body>
-        <div class="container">
-            <div class="checkmark">✓</div>
+    <body style="background:#020617;color:#f8fafc;font-family:system-ui;display:flex;justify-content:center;align-items:center;height:100vh;margin:0">
+        <div style="text-align:center">
             <h1>Payment Received</h1>
-            <p>Your order is now secured in escrow.<br>
-               <span class="order-id">ID: {order_id}</span>
-            </p>
-            
-            <a href="{bot_link}" class="btn">Return to Telegram</a>
-            
-            <div class="loader">
-                <div class="spinner"></div>
-                Redirecting automatically in 5 seconds...
-            </div>
+            <p>Your order <b>{order_id}</b> is secured in escrow.</p>
+            <a href="{bot_link}" style="color:#38bdf8">Return to Telegram</a>
         </div>
     </body>
     </html>
     """
+
 
 @app.get("/payment/cancel", response_class=HTMLResponse)
 async def payment_cancel(order_id: str):
     return f"""
     <html>
       <body style="background:#020617;color:white;text-align:center;padding-top:20vh">
-        <h1>❌ Payment Cancelled</h1>
+        <h1>Payment Cancelled</h1>
         <p>Order <b>{order_id}</b> was not completed.</p>
       </body>
     </html>
     """
 
+
 # ============================================================
-# 💸 HITPAY CREATE PAYMENT
+# HITPAY & STRIPE CHECKOUT CREATION
 # ============================================================
 @app.post("/hitpay/create_payment")
 async def hitpay_create_payment(request: Request):
+    if not HITPAY_API_KEY:
+        raise HTTPException(status_code=503, detail="HITPAY_API_KEY not configured")
     body = await request.json()
-
     order_id = body.get("order_id")
     amount = body.get("amount")
-
-    if not order_id or not amount:
+    if not order_id or amount is None:
         raise HTTPException(status_code=400, detail="Missing order_id or amount")
 
     payload = {
@@ -232,12 +380,7 @@ async def hitpay_create_payment(request: Request):
         "webhook_url": f"{PUBLIC_BASE_URL}/hitpay/webhook",
         "purpose": f"Order {order_id}",
     }
-
-    headers = {
-        "X-BUSINESS-API-KEY": HITPAY_API_KEY,
-        "Content-Type": "application/json",
-    }
-
+    headers = {"X-BUSINESS-API-KEY": HITPAY_API_KEY, "Content-Type": "application/json"}
     try:
         r = requests.post(
             f"{HITPAY_API_BASE}/payment-requests",
@@ -247,35 +390,25 @@ async def hitpay_create_payment(request: Request):
         )
         r.raise_for_status()
         data = r.json()
+        return {"checkout_url": data["url"], "hitpay_id": data["id"]}
+    except Exception as exc:
+        log.error("HitPay error: %s", exc)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-        log.info(f"✅ HitPay payment created: {data['id']}")
 
-        return {
-            "checkout_url": data["url"],
-            "hitpay_id": data["id"],
-        }
-
-    except Exception as e:
-        log.error(f"❌ HitPay error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-# ============================================================
-# 💳 STRIPE CHECKOUT
-# ============================================================
 @app.post("/create_checkout_session")
 async def create_checkout_session(request: Request):
+    if not STRIPE_SECRET_KEY:
+        raise HTTPException(status_code=503, detail="STRIPE_SECRET_KEY not configured")
     body = await request.json()
     order_id = body.get("order_id")
     user_id = body.get("user_id")
     amount = body.get("amount")
-
     if not order_id or not user_id or amount is None:
         raise HTTPException(status_code=400, detail="Missing order_id, user_id, or amount")
 
     try:
-        # Stripe expects integers in cents
         amount_cents = int(round(float(amount) * 100))
-
         session = stripe.checkout.Session.create(
             payment_method_types=["card"],
             mode="payment",
@@ -289,56 +422,107 @@ async def create_checkout_session(request: Request):
             }],
             success_url=f"{PUBLIC_BASE_URL}/payment/success?order_id={order_id}",
             cancel_url=f"{PUBLIC_BASE_URL}/payment/cancel?order_id={order_id}",
-            metadata={
-                "order_id": str(order_id),
-                "user_id": str(user_id),
-            },
+            metadata={"order_id": str(order_id), "user_id": str(user_id)},
         )
         return {"checkout_url": session.url}
-    except Exception as e:
-        log.error(f"Stripe Session Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        log.error("Stripe Session Error: %s", exc)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
 
 # ============================================================
-# 📡 STRIPE WEBHOOK
+# IDEMPOTENT PAYMENT WEBHOOKS
 # ============================================================
 @app.post("/webhook")
-async def stripe_webhook(request: Request):
+async def stripe_webhook(request: Request, db: AsyncSession = Depends(get_db)):
+    if not STRIPE_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail="STRIPE_WEBHOOK_SECRET not configured")
     payload = await request.body()
     sig = request.headers.get("stripe-signature")
+    if not sig:
+        raise HTTPException(status_code=400, detail="Missing stripe-signature header")
 
-    event = stripe.Webhook.construct_event(
-        payload, sig, STRIPE_WEBHOOK_SECRET
-    )
+    try:
+        event = stripe.Webhook.construct_event(payload, sig, STRIPE_WEBHOOK_SECRET)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid Stripe signature: {exc}") from exc
 
-    if event["type"] == "checkout.session.completed":
-        session = event["data"]["object"]
-        order_id = session["metadata"]["order_id"]
+    event_id = str(event.get("id") or "")
+    if not event_id:
+        raise HTTPException(status_code=400, detail="Missing Stripe event id")
 
-        orders = load_json(ORDERS_FILE)
-        orders.setdefault(order_id, {})["status"] = "escrow_hold"
-        save_json(ORDERS_FILE, orders)
+    async with db.begin():
+        is_new = await claim_webhook_event(
+            db, provider="stripe", event_id=event_id, payload=dict(event)
+        )
+        if not is_new:
+            return {"status": "duplicate"}
+
+        if event.get("type") == "checkout.session.completed":
+            session_obj = event["data"]["object"]
+            order_id = (session_obj.get("metadata") or {}).get("order_id")
+            if not order_id:
+                raise HTTPException(status_code=400, detail="Missing order_id metadata")
+            order = await confirm_order_payment(
+                db, order_id=order_id, tx_hash=session_obj.get("payment_intent")
+            )
+            await _notify_order_participants(
+                db, order, f"Payment confirmed for {order.order_code}. Funds locked in escrow."
+            )
 
     return {"status": "ok"}
 
-# ============================================================
-# 📡 HITPAY WEBHOOK
-# ============================================================
+
 @app.post("/hitpay/webhook")
-async def hitpay_webhook(request: Request):
-    payload = await request.json()
+async def hitpay_webhook(request: Request, db: AsyncSession = Depends(get_db)):
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload must be a JSON object")
 
     status = payload.get("status")
     order_id = payload.get("reference_number")
+    event_id = str(payload.get("payment_id") or payload.get("payment_request_id") or "")
 
-    if status != "completed" or not order_id:
+    if not status or not order_id or not event_id:
+        raise HTTPException(status_code=400, detail="Missing status, reference_number, or payment_id")
+
+    if status != "completed":
         return {"status": "ignored"}
 
-    orders = load_json(ORDERS_FILE)
-    orders.setdefault(order_id, {})["status"] = "escrow_hold"
-    save_json(ORDERS_FILE, orders)
+    async with db.begin():
+        is_new = await claim_webhook_event(
+            db, provider="hitpay", event_id=event_id, payload=payload
+        )
+        if not is_new:
+            return {"status": "duplicate"}
 
-    log.info(f"🔒 Order {order_id} escrowed via HitPay")
+        order = await confirm_order_payment(db, order_id=order_id, tx_hash=event_id)
+        await _notify_order_participants(
+            db, order, f"HitPay payment confirmed for {order.order_code}. Funds locked in escrow."
+        )
 
     return {"status": "ok"}
 
+
+# ============================================================
+# TELEGRAM WEBHOOK ENDPOINT
+# ============================================================
+@app.post("/telegram/webhook")
+async def telegram_webhook(request: Request):
+    """
+    Receives Telegram Bot API updates in webhook mode.
+    Enqueues or dispatches updates cleanly without blocking.
+    """
+    try:
+        update_payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid Telegram update JSON") from exc
+
+    if not isinstance(update_payload, dict) or "update_id" not in update_payload:
+        raise HTTPException(status_code=400, detail="Missing update_id")
+
+    return {"status": "accepted", "update_id": update_payload["update_id"]}

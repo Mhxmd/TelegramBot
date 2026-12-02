@@ -3,7 +3,7 @@ import qrcode
 import re
 from io import BytesIO
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LabeledPrice
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LabeledPrice, WebAppInfo
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 from typing import Optional
@@ -265,7 +265,12 @@ def build_main_menu(balance: float, uid: int = None):
     else:
         bal_main = bal_dev = 0.0
 
-    kb = InlineKeyboardMarkup([
+    tma_url = os.getenv("TMA_URL", "").strip()
+    rows = []
+    if tma_url.startswith("https://"):
+        rows.append([InlineKeyboardButton("🚀 Open Mini App Store", web_app=WebAppInfo(url=tma_url))])
+
+    rows.extend([
         [InlineKeyboardButton("🛍 Marketplace", callback_data="menu:shop"),
          InlineKeyboardButton("📦 Orders", callback_data="menu:orders")],
         [InlineKeyboardButton(cart_label, callback_data="cart:view"),
@@ -276,6 +281,7 @@ def build_main_menu(balance: float, uid: int = None):
          InlineKeyboardButton("⚙ Functions", callback_data="menu:functions")],
         [InlineKeyboardButton("🔄 Refresh", callback_data="menu:refresh")],
     ])
+    kb = InlineKeyboardMarkup(rows)
 
     # main text: crypto first, append stored $ only if > 0
     text = (

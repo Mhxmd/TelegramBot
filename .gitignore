@@ -1,6 +1,11 @@
 venv/
+.venv/
 __pycache__/
+.pytest_cache/
+node_modules/
+.next/
 .env
 *.pyc
+*.db
 data/cart.json
 users.json

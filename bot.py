@@ -846,37 +846,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat.is_in_private_thread(uid):
         return await chat.handle_private_message(update, context, text)
 
-    # STEP 5 — IMAGE (final)
-    if st["phase"] == "add_image":
-        # accept EITHER a photo OR the text "/skip"
-        if update.effective_message.photo:
-            st["image_url"] = update.effective_message.photo[-1].file_id
-        elif text and text.lower() == "/skip":
-            st["image_url"] = None
-        else:
-            return await msg.reply_text("Please send a photo or type /skip.")
-
-        # ----- create product -----
-        title, price, qty, desc = st["title"], st["price"], st["qty"], st["desc"]
-        image_url = st.get("image_url")
-        sku = storage.add_seller_product(user_id, title, price, desc, stock=qty, image_url=image_url)
-        storage.user_flow_state.pop(user_id, None)
-
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🏠 Main Menu", callback_data="menu:main")],
-            [InlineKeyboardButton("🛍 Marketplace", callback_data="menu:shop")],
-        ])
-
-        await msg.reply_text(
-            f"✅ *Listing Added!*\n\n"
-            f"• *Title:* {title}\n"
-            f"• *Price:* ${price:.2f}\n"
-            f"• *Stock:* {qty}\n"
-            f"• *SKU:* `{sku}`" + ("\n• *Image attached*" if image_url else ""),
-            parse_mode="Markdown",
-            reply_markup=kb
-        )
-    # 6. WALLET WITHDRAWAL
+    # 5. WALLET WITHDRAWAL
     if wallet.is_in_withdraw_flow(uid):
         return await wallet.handle_withdraw_flow(update, context, text)
 
