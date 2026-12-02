@@ -12,6 +12,7 @@ from core.config import settings
 from core.db import AsyncSessionLocal
 from core.escrow_machine import release_escrow_funds
 from core.models import Order, OrderStatus
+from core.ton_indexer import sync_pending_ton_orders
 
 log = logging.getLogger("core.worker")
 
@@ -68,14 +69,20 @@ async def send_telegram_notification_job(ctx: dict, telegram_id: str, text: str)
         return resp.is_success
 
 
+async def sync_pending_ton_orders_job(ctx: dict) -> int:
+    return await sync_pending_ton_orders()
+
+
 class WorkerSettings:
     redis_settings = RedisSettings.from_dsn(settings.redis_url)
     functions = [
         expire_pending_orders_job,
         auto_release_shipped_orders_job,
         send_telegram_notification_job,
+        sync_pending_ton_orders_job,
     ]
     cron_jobs = [
         cron(expire_pending_orders_job, minute={0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55}),
         cron(auto_release_shipped_orders_job, hour={0, 6, 12, 18}, minute=0),
+        cron(sync_pending_ton_orders_job, second=0),
     ]

@@ -1,6 +1,6 @@
 "use client";
 
-import { TonConnectButton, useTonAddress } from "@tonconnect/ui-react";
+import { TonConnectButton, useTonAddress, useTonConnectUI } from "@tonconnect/ui-react";
 import {
   AlertTriangle,
   Check,
@@ -71,6 +71,7 @@ interface TgWebApp {
   };
   ready?: () => void;
   expand?: () => void;
+  openLink?: (url: string) => void;
 }
 
 declare global {
@@ -162,6 +163,7 @@ function getTimelineIndex(status: string): number {
 
 export default function MarketplacePage() {
   const tonAddress = useTonAddress();
+  const [tonConnectUI] = useTonConnectUI();
   const [mounted, setMounted] = useState(false);
   const [tgUserLabel, setTgUserLabel] = useState<string>("Guest Demo");
   const [tab, setTab] = useState<"shop" | "orders">("shop");
@@ -338,7 +340,34 @@ export default function MarketplacePage() {
       haptic("success");
       setCart({});
       setCartSheetOpen(false);
-      setToast(`Order ${data.order_code} created (${data.status})`);
+
+      if (data.checkout_url) {
+        setToast(`Redirecting to ${paymentRail.toUpperCase()} checkout...`);
+        const tg = window.Telegram?.WebApp;
+        if (tg?.openLink) {
+          tg.openLink(data.checkout_url);
+        } else {
+          window.location.href = data.checkout_url;
+        }
+      } else if (data.ton_intent?.contract_address) {
+        if (!tonAddress) {
+          setToast(`Order ${data.order_code} created. Connect your TON wallet to pay.`);
+        } else {
+          await tonConnectUI.sendTransaction({
+            validUntil: Math.floor(Date.now() / 1000) + 600,
+            messages: [
+              {
+                address: data.ton_intent.contract_address,
+                amount: data.ton_intent.amount_nanoton,
+              },
+            ],
+          });
+          setToast(`TON transaction sent for ${data.order_code}. Awaiting finality...`);
+        }
+      } else {
+        setToast(`Order ${data.order_code} created (${data.status})`);
+      }
+
       setTab("orders");
       await Promise.all([loadProducts(), loadOrders()]);
     } finally {

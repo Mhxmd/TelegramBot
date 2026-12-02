@@ -17,7 +17,9 @@ import stripe
 
 from core.aml import AmlBlockedError
 from core.auth import AuthVerificationError, verify_telegram_init_data
+from core.chain_adapter import TONEscrowProvider
 from core.checkout import CheckoutItem, InsufficientStockError, confirm_order_payment, create_order_with_lock
+from core.config import settings
 from core.db import AsyncSessionLocal, get_db
 from core.escrow_machine import (
     InvalidTransitionError,
@@ -28,6 +30,7 @@ from core.escrow_machine import (
 )
 from core.idempotency import IdempotencyConflictError, claim_webhook_event
 from core.models import Order, Product, User, UserIdentity
+from core.payouts import disburse_seller_fiat_payout
 from core.services import (
     enqueue_notification,
     get_or_create_user_by_identity,
@@ -275,6 +278,66 @@ async def api_list_products(db: AsyncSession = Depends(get_db)):
     ]
 
 
+def _create_checkout_url(order: Order) -> str | None:
+    if order.payment_rail == "stripe" and STRIPE_SECRET_KEY:
+        try:
+            session = stripe.checkout.Session.create(
+                payment_method_types=["card"],
+                mode="payment",
+                line_items=[{
+                    "price_data": {
+                        "currency": order.currency.lower(),
+                        "product_data": {"name": f"Xchange Order {order.order_code}"},
+                        "unit_amount": int(order.total_minor),
+                    },
+                    "quantity": 1,
+                }],
+                success_url=f"{PUBLIC_BASE_URL}/payment/success?order_id={order.id}",
+                cancel_url=f"{PUBLIC_BASE_URL}/payment/cancel?order_id={order.id}",
+                metadata={"order_id": order.id, "order_code": order.order_code},
+            )
+            return session.url
+        except Exception as exc:
+            log.warning("Stripe checkout session creation skipped: %s", exc)
+    elif order.payment_rail == "hitpay" and HITPAY_API_KEY:
+        try:
+            r = requests.post(
+                f"{HITPAY_API_BASE}/payment-requests",
+                json={
+                    "amount": round(order.total_minor / 100.0, 2),
+                    "currency": order.currency,
+                    "reference_number": order.id,
+                    "redirect_url": f"{PUBLIC_BASE_URL}/payment/success?order_id={order.id}",
+                    "webhook_url": f"{PUBLIC_BASE_URL}/hitpay/webhook",
+                    "purpose": f"Order {order.order_code}",
+                },
+                headers={"X-BUSINESS-API-KEY": HITPAY_API_KEY, "Content-Type": "application/json"},
+                timeout=15,
+            )
+            r.raise_for_status()
+            return r.json().get("url")
+        except Exception as exc:
+            log.warning("HitPay payment request creation skipped: %s", exc)
+    return None
+
+
+def _build_ton_intent(order: Order) -> dict | None:
+    if order.payment_rail != "ton" or not settings.ton_escrow_contract:
+        return None
+    instr = TONEscrowProvider(settings.ton_escrow_contract).build_deposit_instruction(
+        order_code=order.order_code,
+        seller_address=settings.ton_escrow_contract,
+        amount_minor=order.total_minor,
+        currency=order.currency,
+    )
+    return {
+        "chain": instr.chain,
+        "contract_address": instr.contract_address,
+        "amount_nanoton": str(instr.amount_minor),
+        "comment": instr.payload_comment,
+    }
+
+
 @app.post("/api/v1/orders/checkout")
 async def api_checkout(
     payload: CheckoutRequest,
@@ -304,6 +367,8 @@ async def api_checkout(
             "total_minor": order.total_minor,
             "currency": order.currency,
             "payment_rail": order.payment_rail,
+            "checkout_url": _create_checkout_url(order),
+            "ton_intent": _build_ton_intent(order),
         }
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -337,6 +402,36 @@ async def api_ship_order(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@app.post("/api/v1/orders/{order_id}/verify-ton")
+async def api_verify_ton_payment(
+    order_id: str,
+    tx_hash: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    if not settings.ton_escrow_contract:
+        raise HTTPException(status_code=503, detail="TON_ESCROW_CONTRACT not configured")
+    async with db.begin():
+        order = (
+            await db.execute(select(Order).where(Order.id == order_id).with_for_update())
+        ).scalar_one_or_none()
+        if order is None:
+            raise HTTPException(status_code=404, detail="Order not found")
+        if order.payment_rail != "ton":
+            raise HTTPException(status_code=400, detail="Order is not a TON payment")
+        from core.chain_adapter import sgd_minor_to_nanoton
+
+        expected_nanotons = sgd_minor_to_nanoton(order.total_minor)
+        ok = await TONEscrowProvider(settings.ton_escrow_contract).verify_deposit_tx(
+            tx_hash=tx_hash or "",
+            expected_order_code=order.order_code,
+            expected_minor=expected_nanotons,
+        )
+        if not ok:
+            raise HTTPException(status_code=402, detail="TON deposit not yet confirmed on-chain")
+        await confirm_order_payment(db, order_id=order.id, tx_hash=tx_hash)
+    return {"order_id": order.id, "status": order.status.value}
+
+
 @app.post("/api/v1/orders/{order_id}/confirm-delivery")
 async def api_confirm_delivery(order_id: str, db: AsyncSession = Depends(get_db)):
     try:
@@ -347,10 +442,15 @@ async def api_confirm_delivery(order_id: str, db: AsyncSession = Depends(get_db)
             if order is None:
                 raise HTTPException(status_code=404, detail="Order not found")
             await release_escrow_funds(db, order)
+            payout_transfer_id = await disburse_seller_fiat_payout(db, order)
             await _notify_order_participants(
                 db, order, f"Order {order.order_code} completed. Escrow released."
             )
-        return {"order_id": order.id, "status": order.status.value}
+        return {
+            "order_id": order.id,
+            "status": order.status.value,
+            "payout_transfer_id": payout_transfer_id,
+        }
     except InvalidTransitionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
