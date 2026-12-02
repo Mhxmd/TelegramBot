@@ -15,7 +15,13 @@ import {
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE ||
+  (typeof window !== "undefined" &&
+  window.location.hostname !== "127.0.0.1" &&
+  window.location.hostname !== "localhost"
+    ? "https://telegrambot-1lrq.onrender.com"
+    : "http://127.0.0.1:8000");
 const DEMO_BUYER_ID = "demo-buyer-1001";
 
 interface Product {
