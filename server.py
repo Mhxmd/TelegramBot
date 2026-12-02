@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import logging
 import os
 import pathlib
@@ -7,6 +8,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
+import httpx
 from pydantic import BaseModel, Field
 import requests
 from sqlalchemy import select
@@ -16,7 +18,7 @@ import stripe
 from core.aml import AmlBlockedError
 from core.auth import AuthVerificationError, verify_telegram_init_data
 from core.checkout import CheckoutItem, InsufficientStockError, confirm_order_payment, create_order_with_lock
-from core.db import get_db
+from core.db import AsyncSessionLocal, get_db
 from core.escrow_machine import (
     InvalidTransitionError,
     mark_shipped,
@@ -25,7 +27,7 @@ from core.escrow_machine import (
     resolve_dispute,
 )
 from core.idempotency import IdempotencyConflictError, claim_webhook_event
-from core.models import Order, UserIdentity
+from core.models import Order, Product, User, UserIdentity
 from core.services import (
     enqueue_notification,
     get_or_create_user_by_identity,
@@ -40,7 +42,9 @@ BASE_DIR = pathlib.Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").strip()
+TMA_URL = os.getenv("TMA_URL", "").strip()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+SEED_DEMO = os.getenv("SEED_DEMO", "true").lower() in ("1", "true", "yes")
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "").strip()
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
 HITPAY_API_KEY = os.getenv("HITPAY_API_KEY", "").strip()
@@ -55,7 +59,77 @@ CORS_ORIGINS = [
     if o.strip()
 ]
 
-app = FastAPI(title="Xchange Marketplace API")
+async def _seed_demo_products_if_empty() -> None:
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                existing = (await session.execute(select(Product).limit(1))).scalar_one_or_none()
+                if existing is not None:
+                    return
+                seller = User(role="seller")
+                session.add(seller)
+                await session.flush()
+                session.add_all([
+                    Product(
+                        sku="XCH-KEY-01",
+                        seller_id=seller.id,
+                        title="Keychron Q1 Mechanical Keyboard",
+                        description="Custom aluminum 75% mechanical keyboard, hot-swappable.",
+                        price_minor=18900,
+                        currency="SGD",
+                        stock=5,
+                        reserved_stock=0,
+                    ),
+                    Product(
+                        sku="XCH-AUD-02",
+                        seller_id=seller.id,
+                        title="Sony WH-1000XM5 Headphones",
+                        description="Wireless noise-canceling over-ear headphones.",
+                        price_minor=42900,
+                        currency="SGD",
+                        stock=3,
+                        reserved_stock=0,
+                    ),
+                    Product(
+                        sku="XCH-TON-03",
+                        seller_id=seller.id,
+                        title="Ledger Nano X Hardware Wallet",
+                        description="Bluetooth hardware wallet for TON & EVM self-custody.",
+                        price_minor=21500,
+                        currency="SGD",
+                        stock=8,
+                        reserved_stock=0,
+                    ),
+                ])
+                log.info("Auto-seeded 3 starter products into database.")
+    except Exception as exc:
+        log.warning("Auto-seed skipped: %s", exc)
+
+
+async def _register_telegram_webhook() -> None:
+    if not BOT_TOKEN or not PUBLIC_BASE_URL.startswith("https://"):
+        return
+    webhook_url = f"{PUBLIC_BASE_URL.rstrip('/')}/telegram/webhook"
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/setWebhook",
+                json={"url": webhook_url},
+            )
+            log.info("Telegram setWebhook (%s): %s", webhook_url, r.text)
+    except Exception as exc:
+        log.warning("Telegram setWebhook failed: %s", exc)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if SEED_DEMO:
+        await _seed_demo_products_if_empty()
+    await _register_telegram_webhook()
+    yield
+
+
+app = FastAPI(title="Xchange Marketplace API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -514,8 +588,8 @@ async def hitpay_webhook(request: Request, db: AsyncSession = Depends(get_db)):
 @app.post("/telegram/webhook")
 async def telegram_webhook(request: Request):
     """
-    Receives Telegram Bot API updates in webhook mode.
-    Enqueues or dispatches updates cleanly without blocking.
+    Receives Telegram Bot API updates in webhook mode and replies to /start & /shop
+    with the Mini App Store launcher button.
     """
     try:
         update_payload = await request.json()
@@ -524,5 +598,30 @@ async def telegram_webhook(request: Request):
 
     if not isinstance(update_payload, dict) or "update_id" not in update_payload:
         raise HTTPException(status_code=400, detail="Missing update_id")
+
+    message = update_payload.get("message") or {}
+    text = (message.get("text") or "").strip()
+    chat_id = (message.get("chat") or {}).get("id")
+
+    if BOT_TOKEN and chat_id and (text.startswith("/start") or text.startswith("/shop")):
+        tma = os.getenv("TMA_URL", "").strip() or TMA_URL
+        body: dict = {
+            "chat_id": chat_id,
+            "text": "Welcome to Xchange Marketplace!\nTap below to browse the catalog and pay safely via escrow.",
+        }
+        if tma.startswith("https://"):
+            body["reply_markup"] = {
+                "inline_keyboard": [
+                    [{"text": "🚀 Open Mini App Store", "web_app": {"url": tma}}]
+                ]
+            }
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                    json=body,
+                )
+        except Exception as exc:
+            log.warning("Failed to send Telegram reply: %s", exc)
 
     return {"status": "accepted", "update_id": update_payload["update_id"]}
