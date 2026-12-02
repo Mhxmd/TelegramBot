@@ -3,14 +3,22 @@
 import { TonConnectButton, useTonAddress } from "@tonconnect/ui-react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  CreditCard,
+  Headphones,
+  Keyboard,
+  Lock,
   Package,
+  QrCode,
   RefreshCw,
   Search,
   ShieldCheck,
   ShoppingBag,
   ShoppingCart,
+  Sparkles,
   Truck,
+  Wallet,
   X,
 } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
@@ -22,6 +30,7 @@ const API_BASE =
   window.location.hostname !== "localhost"
     ? "https://telegrambot-1lrq.onrender.com"
     : "http://127.0.0.1:8000");
+
 const DEMO_BUYER_ID = "demo-buyer-1001";
 
 interface Product {
@@ -56,14 +65,6 @@ interface TgWebApp {
   initDataUnsafe?: {
     user?: { id?: number; first_name?: string; username?: string };
   };
-  themeParams?: {
-    bg_color?: string;
-    secondary_bg_color?: string;
-    text_color?: string;
-    hint_color?: string;
-    button_color?: string;
-    button_text_color?: string;
-  };
   HapticFeedback?: {
     impactOccurred?: (style: "light" | "medium" | "heavy") => void;
     notificationOccurred?: (type: "error" | "success" | "warning") => void;
@@ -84,14 +85,50 @@ function formatMoney(minor: number, currency: string) {
   return `${currency} ${(minor / 100).toFixed(2)}`;
 }
 
+function getCategory(sku: string): string {
+  if (sku.includes("KEY")) return "Peripherals";
+  if (sku.includes("AUD")) return "Audio";
+  if (sku.includes("TON")) return "Web3";
+  return "Gear";
+}
+
+function ProductIcon({ sku }: { sku: string }) {
+  if (sku.includes("KEY")) return <Keyboard size={22} color="var(--wise-lime)" />;
+  if (sku.includes("AUD")) return <Headphones size={22} color="var(--wise-lime)" />;
+  if (sku.includes("TON")) return <Wallet size={22} color="var(--wise-lime)" />;
+  return <Sparkles size={22} color="var(--wise-lime)" />;
+}
+
+const TIMELINE_STEPS = ["Paid", "Escrow", "Shipped", "Released"] as const;
+
+function getTimelineIndex(status: string): number {
+  switch (status) {
+    case "PENDING_PAYMENT":
+      return 0;
+    case "ESCROW_LOCKED":
+      return 2;
+    case "SHIPPED":
+      return 3;
+    case "COMPLETED":
+      return 4;
+    default:
+      return 1;
+  }
+}
+
 export default function MarketplacePage() {
   const tonAddress = useTonAddress();
   const [mounted, setMounted] = useState(false);
   const [tgUserLabel, setTgUserLabel] = useState<string>("Guest Demo");
   const [tab, setTab] = useState<"shop" | "orders">("shop");
+  const [orderFilter, setOrderFilter] = useState<"all" | "active" | "done">("all");
+  const [category, setCategory] = useState<string>("All");
   const [products, setProducts] = useState<Product[]>([]);
+  const [loadingProducts, setLoadingProducts] = useState(true);
   const [orders, setOrders] = useState<Order[]>([]);
   const [cart, setCart] = useState<Record<string, CartItem>>({});
+  const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [detailQty, setDetailQty] = useState(1);
   const [cartSheetOpen, setCartSheetOpen] = useState(false);
   const [paymentRail, setPaymentRail] = useState<"hitpay" | "stripe" | "ton">("hitpay");
   const [search, setSearch] = useState("");
@@ -115,11 +152,14 @@ export default function MarketplacePage() {
   }, []);
 
   const loadProducts = useCallback(async () => {
+    setLoadingProducts(true);
     try {
       const res = await fetch(`${API_BASE}/api/v1/products`);
       if (res.ok) setProducts(await res.json());
     } catch {
       setToast(`Cannot reach API at ${API_BASE}`);
+    } finally {
+      setLoadingProducts(false);
     }
   }, []);
 
@@ -142,18 +182,6 @@ export default function MarketplacePage() {
     if (tg) {
       tg.ready?.();
       tg.expand?.();
-
-      const tp = tg.themeParams;
-      if (tp) {
-        const root = document.documentElement.style;
-        if (tp.bg_color) root.setProperty("--tg-bg", tp.bg_color);
-        if (tp.secondary_bg_color) root.setProperty("--tg-card", tp.secondary_bg_color);
-        if (tp.text_color) root.setProperty("--tg-text", tp.text_color);
-        if (tp.hint_color) root.setProperty("--tg-hint", tp.hint_color);
-        if (tp.button_color) root.setProperty("--tg-accent", tp.button_color);
-        if (tp.button_text_color) root.setProperty("--tg-btn-text", tp.button_text_color);
-      }
-
       const u = tg.initDataUnsafe?.user;
       if (u?.username) setTgUserLabel(`@${u.username}`);
       else if (u?.first_name) setTgUserLabel(u.first_name);
@@ -162,16 +190,37 @@ export default function MarketplacePage() {
     loadOrders();
   }, [loadProducts, loadOrders]);
 
+  const categories = useMemo(() => {
+    const cats = new Set(products.map((p) => getCategory(p.sku)));
+    return ["All", ...Array.from(cats)];
+  }, [products]);
+
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return products;
-    return products.filter(
-      (p) =>
+    return products.filter((p) => {
+      const matchesCat = category === "All" || getCategory(p.sku) === category;
+      const matchesQuery =
+        !q ||
         p.title.toLowerCase().includes(q) ||
         p.sku.toLowerCase().includes(q) ||
-        p.description.toLowerCase().includes(q)
-    );
-  }, [products, search]);
+        p.description.toLowerCase().includes(q);
+      return matchesCat && matchesQuery;
+    });
+  }, [products, search, category]);
+
+  const filteredOrders = useMemo(() => {
+    if (orderFilter === "active") {
+      return orders.filter((o) =>
+        ["PENDING_PAYMENT", "ESCROW_LOCKED", "SHIPPED", "DISPUTED"].includes(o.status)
+      );
+    }
+    if (orderFilter === "done") {
+      return orders.filter((o) =>
+        ["COMPLETED", "REFUNDED", "PARTIAL_REFUND", "CANCELLED", "EXPIRED"].includes(o.status)
+      );
+    }
+    return orders;
+  }, [orders, orderFilter]);
 
   const cartItems = Object.values(cart);
   const cartCount = cartItems.reduce((sum, item) => sum + item.qty, 0);
@@ -180,11 +229,11 @@ export default function MarketplacePage() {
     0
   );
 
-  function addToCart(product: Product) {
+  function addToCart(product: Product, qtyToAdd = 1) {
     haptic("light");
     setCart((prev) => {
       const existing = prev[product.sku];
-      const nextQty = (existing?.qty || 0) + 1;
+      const nextQty = (existing?.qty || 0) + qtyToAdd;
       if (nextQty > product.available_stock) {
         haptic("error");
         setToast(`Only ${product.available_stock} unit(s) left for ${product.sku}`);
@@ -311,42 +360,42 @@ export default function MarketplacePage() {
         maxWidth: 480,
         margin: "0 auto",
         minHeight: "100dvh",
-        padding: "12px 14px calc(92px + env(safe-area-inset-bottom))",
-        background: "var(--tg-bg)",
+        padding: "14px 14px calc(96px + env(safe-area-inset-bottom))",
+        background: "var(--wise-bg)",
       }}
     >
-      {/* Compact Telegram Mini App Header */}
+      {/* Wise-Styled Header */}
       <header
         style={{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 10,
-          paddingBottom: 12,
+          paddingBottom: 14,
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
           <div
             style={{
-              width: 36,
-              height: 36,
-              borderRadius: 10,
-              background: "var(--tg-accent)",
+              width: 38,
+              height: 38,
+              borderRadius: 12,
+              background: "var(--wise-lime)",
               display: "grid",
               placeItems: "center",
               flexShrink: 0,
             }}
           >
-            <ShieldCheck size={20} color="var(--tg-btn-text)" />
+            <ShieldCheck size={21} color="var(--wise-forest)" strokeWidth={2.4} />
           </div>
           <div style={{ minWidth: 0 }}>
-            <div style={{ fontSize: 16, fontWeight: 700, whiteSpace: "nowrap" }}>
-              Xchange Store
+            <div style={{ fontSize: 17, fontWeight: 800, letterSpacing: "-0.02em" }}>
+              Xchange
             </div>
             <div
               style={{
-                fontSize: 11,
-                color: "var(--tg-hint)",
+                fontSize: 12,
+                color: "var(--wise-muted)",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 whiteSpace: "nowrap",
@@ -370,20 +419,20 @@ export default function MarketplacePage() {
           gridTemplateColumns: "1fr 1fr",
           gap: 6,
           padding: 4,
-          borderRadius: 12,
-          background: "var(--tg-card)",
-          border: "1px solid var(--tg-border)",
+          borderRadius: 14,
+          background: "var(--wise-card)",
+          border: "1px solid var(--wise-border)",
         }}
       >
         <button
           onClick={() => setTab("shop")}
           style={{
-            padding: "9px 10px",
-            borderRadius: 9,
+            padding: "10px 12px",
+            borderRadius: 10,
             border: "none",
-            background: tab === "shop" ? "var(--tg-accent)" : "transparent",
-            color: tab === "shop" ? "var(--tg-btn-text)" : "var(--tg-hint)",
-            fontWeight: 600,
+            background: tab === "shop" ? "var(--wise-lime)" : "transparent",
+            color: tab === "shop" ? "var(--wise-forest)" : "var(--wise-muted)",
+            fontWeight: 700,
             fontSize: 13,
             display: "flex",
             alignItems: "center",
@@ -399,12 +448,12 @@ export default function MarketplacePage() {
             loadOrders();
           }}
           style={{
-            padding: "9px 10px",
-            borderRadius: 9,
+            padding: "10px 12px",
+            borderRadius: 10,
             border: "none",
-            background: tab === "orders" ? "var(--tg-accent)" : "transparent",
-            color: tab === "orders" ? "var(--tg-btn-text)" : "var(--tg-hint)",
-            fontWeight: 600,
+            background: tab === "orders" ? "var(--wise-lime)" : "transparent",
+            color: tab === "orders" ? "var(--wise-forest)" : "var(--wise-muted)",
+            fontWeight: 700,
             fontSize: 13,
             display: "flex",
             alignItems: "center",
@@ -421,11 +470,11 @@ export default function MarketplacePage() {
         <div
           style={{
             marginTop: 12,
-            padding: "10px 12px",
-            borderRadius: 10,
-            background: "var(--tg-card-elevated)",
-            border: "1px solid var(--tg-accent)",
-            color: "var(--tg-text)",
+            padding: "11px 14px",
+            borderRadius: 12,
+            background: "var(--wise-card-elevated)",
+            border: "1px solid var(--wise-lime)",
+            color: "var(--wise-text)",
             fontSize: 13,
             display: "flex",
             justifyContent: "space-between",
@@ -436,7 +485,7 @@ export default function MarketplacePage() {
           <span>{toast}</span>
           <button
             onClick={() => setToast(null)}
-            style={{ background: "none", border: "none", color: "var(--tg-hint)", padding: 2 }}
+            style={{ background: "none", border: "none", color: "var(--wise-muted)", padding: 2 }}
             aria-label="Close notification"
           >
             <X size={15} />
@@ -445,38 +494,39 @@ export default function MarketplacePage() {
       )}
 
       {tab === "shop" ? (
-        <div style={{ marginTop: 12 }}>
+        <div style={{ marginTop: 14 }}>
           {/* Search Bar */}
-          <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+          <div style={{ display: "flex", gap: 8 }}>
             <div style={{ position: "relative", flex: 1 }}>
               <Search
-                size={15}
-                color="var(--tg-hint)"
-                style={{ position: "absolute", left: 11, top: "50%", transform: "translateY(-50%)" }}
+                size={16}
+                color="var(--wise-muted)"
+                style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)" }}
               />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search catalog..."
+                placeholder="Search gear, wallets, audio..."
                 style={{
                   width: "100%",
-                  padding: "10px 12px 10px 34px",
-                  borderRadius: 10,
-                  border: "1px solid var(--tg-border)",
-                  background: "var(--tg-card)",
-                  color: "var(--tg-text)",
+                  padding: "11px 12px 11px 36px",
+                  borderRadius: 12,
+                  border: "1px solid var(--wise-border)",
+                  background: "var(--wise-card)",
+                  color: "var(--wise-text)",
                   fontSize: 14,
+                  outline: "none",
                 }}
               />
             </div>
             <button
               onClick={loadProducts}
               style={{
-                padding: "0 12px",
-                borderRadius: 10,
-                border: "1px solid var(--tg-border)",
-                background: "var(--tg-card)",
-                color: "var(--tg-hint)",
+                padding: "0 13px",
+                borderRadius: 12,
+                border: "1px solid var(--wise-border)",
+                background: "var(--wise-card)",
+                color: "var(--wise-muted)",
               }}
               aria-label="Refresh catalog"
             >
@@ -484,274 +534,429 @@ export default function MarketplacePage() {
             </button>
           </div>
 
-          {/* Mobile-first Catalog List */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {filteredProducts.map((p) => {
-              const inCartQty = cart[p.sku]?.qty || 0;
+          {/* Refero-style Horizontal Category Chips */}
+          <div
+            style={{
+              display: "flex",
+              gap: 8,
+              overflowX: "auto",
+              padding: "12px 0 4px",
+              scrollbarWidth: "none",
+            }}
+          >
+            {categories.map((cat) => {
+              const active = category === cat;
               return (
-                <div
-                  key={p.id}
+                <button
+                  key={cat}
+                  onClick={() => {
+                    haptic("light");
+                    setCategory(cat);
+                  }}
                   style={{
-                    background: "var(--tg-card)",
-                    border: "1px solid var(--tg-border)",
-                    borderRadius: 14,
-                    padding: 14,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 10,
+                    padding: "7px 14px",
+                    borderRadius: 999,
+                    border: active ? "1px solid var(--wise-lime)" : "1px solid var(--wise-border)",
+                    background: active ? "var(--wise-forest-soft)" : "var(--wise-card)",
+                    color: active ? "var(--wise-lime)" : "var(--wise-muted)",
+                    fontSize: 12,
+                    fontWeight: 700,
+                    whiteSpace: "nowrap",
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                    <div>
-                      <div style={{ fontSize: 11, color: "var(--tg-accent)", fontWeight: 700 }}>
-                        {p.sku}
-                      </div>
-                      <h3 style={{ margin: "2px 0 4px", fontSize: 15, fontWeight: 600 }}>
-                        {p.title}
-                      </h3>
-                    </div>
-                    <span
-                      style={{
-                        alignSelf: "flex-start",
-                        fontSize: 11,
-                        padding: "3px 8px",
-                        borderRadius: 999,
-                        background: "var(--tg-card-elevated)",
-                        color: p.available_stock > 0 ? "#4ade80" : "#f87171",
-                        fontWeight: 600,
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {p.available_stock > 0 ? `${p.available_stock} left` : "Sold out"}
-                    </span>
-                  </div>
-
-                  <p style={{ margin: 0, fontSize: 13, color: "var(--tg-hint)", lineHeight: 1.4 }}>
-                    {p.description}
-                  </p>
-
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      paddingTop: 8,
-                      borderTop: "1px solid var(--tg-border)",
-                    }}
-                  >
-                    <strong style={{ fontSize: 16 }}>
-                      {formatMoney(p.price_minor, p.currency)}
-                    </strong>
-
-                    {inCartQty > 0 ? (
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <button
-                          onClick={() => updateQty(p.sku, -1)}
-                          style={{
-                            width: 32,
-                            height: 32,
-                            borderRadius: 8,
-                            border: "1px solid var(--tg-border)",
-                            background: "var(--tg-bg)",
-                            color: "var(--tg-text)",
-                            fontSize: 16,
-                            fontWeight: 700,
-                          }}
-                        >
-                          -
-                        </button>
-                        <span style={{ minWidth: 18, textAlign: "center", fontWeight: 700 }}>
-                          {inCartQty}
-                        </span>
-                        <button
-                          disabled={inCartQty >= p.available_stock}
-                          onClick={() => updateQty(p.sku, 1)}
-                          style={{
-                            width: 32,
-                            height: 32,
-                            borderRadius: 8,
-                            border: "none",
-                            background: "var(--tg-accent)",
-                            color: "var(--tg-btn-text)",
-                            fontSize: 16,
-                            fontWeight: 700,
-                          }}
-                        >
-                          +
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        disabled={p.available_stock <= 0}
-                        onClick={() => addToCart(p)}
-                        style={{
-                          padding: "8px 16px",
-                          borderRadius: 10,
-                          border: "none",
-                          background: p.available_stock > 0 ? "var(--tg-accent)" : "#334155",
-                          color: "var(--tg-btn-text)",
-                          fontWeight: 600,
-                          fontSize: 13,
-                        }}
-                      >
-                        {p.available_stock > 0 ? "+ Add" : "Sold Out"}
-                      </button>
-                    )}
-                  </div>
-                </div>
+                  {cat}
+                </button>
               );
             })}
           </div>
-        </div>
-      ) : (
-        /* Orders Tab */
-        <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 10 }}>
-          {orders.length === 0 ? (
-            <div
-              style={{
-                background: "var(--tg-card)",
-                border: "1px solid var(--tg-border)",
-                borderRadius: 14,
-                padding: 28,
-                textAlign: "center",
-                color: "var(--tg-hint)",
-                fontSize: 14,
-              }}
-            >
-              No orders yet. Pick an item from the Catalog to place an escrow order.
-            </div>
-          ) : (
-            orders.map((o) => (
-              <div
-                key={o.order_id}
-                style={{
-                  background: "var(--tg-card)",
-                  border: "1px solid var(--tg-border)",
-                  borderRadius: 14,
-                  padding: 14,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 10,
-                }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong style={{ fontSize: 15 }}>{o.order_code}</strong>
-                  <span
+
+          {/* Catalog Cards */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 10 }}>
+            {loadingProducts && products.length === 0 ? (
+              [1, 2, 3].map((n) => (
+                <div
+                  key={n}
+                  className="skeleton"
+                  style={{ height: 132, borderRadius: 16, border: "1px solid var(--wise-border)" }}
+                />
+              ))
+            ) : (
+              filteredProducts.map((p) => {
+                const inCartQty = cart[p.sku]?.qty || 0;
+                return (
+                  <div
+                    key={p.id}
+                    onClick={() => {
+                      setSelectedProduct(p);
+                      setDetailQty(1);
+                    }}
                     style={{
-                      fontSize: 11,
-                      padding: "3px 8px",
-                      borderRadius: 999,
-                      background: "var(--tg-card-elevated)",
-                      color: "#38bdf8",
-                      fontWeight: 700,
+                      background: "var(--wise-card)",
+                      border: "1px solid var(--wise-border)",
+                      borderRadius: 16,
+                      padding: 14,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 12,
+                      cursor: "pointer",
                     }}
                   >
-                    {o.status}
-                  </span>
-                </div>
+                    <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
+                      <div
+                        style={{
+                          width: 48,
+                          height: 48,
+                          borderRadius: 12,
+                          background: "var(--wise-forest-soft)",
+                          border: "1px solid rgba(159,232,112,0.22)",
+                          display: "grid",
+                          placeItems: "center",
+                          flexShrink: 0,
+                        }}
+                      >
+                        <ProductIcon sku={p.sku} />
+                      </div>
 
-                <div style={{ fontSize: 13, color: "var(--tg-hint)" }}>
-                  {formatMoney(o.total_minor, o.currency)} • {o.payment_rail.toUpperCase()}
-                  {o.tracking_number ? ` • Tracking: ${o.tracking_number}` : ""}
-                </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 8,
+                          }}
+                        >
+                          <span style={{ fontSize: 11, color: "var(--wise-lime)", fontWeight: 700 }}>
+                            {getCategory(p.sku).toUpperCase()} • {p.sku}
+                          </span>
+                          <span
+                            style={{
+                              fontSize: 11,
+                              padding: "2px 8px",
+                              borderRadius: 999,
+                              background: "var(--wise-card-elevated)",
+                              color: p.available_stock > 0 ? "var(--wise-lime)" : "#f87171",
+                              fontWeight: 700,
+                            }}
+                          >
+                            {p.available_stock > 0 ? `${p.available_stock} left` : "Sold out"}
+                          </span>
+                        </div>
+                        <h3 style={{ margin: "4px 0 4px", fontSize: 15, fontWeight: 700 }}>
+                          {p.title}
+                        </h3>
+                        <p
+                          style={{
+                            margin: 0,
+                            fontSize: 13,
+                            color: "var(--wise-muted)",
+                            lineHeight: 1.4,
+                          }}
+                        >
+                          {p.description}
+                        </p>
+                      </div>
+                    </div>
 
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  {o.status === "PENDING_PAYMENT" && (
-                    <button
-                      disabled={busy}
-                      onClick={() => simulateHitPayPayment(o.order_id)}
+                    <div
+                      onClick={(e) => e.stopPropagation()}
                       style={{
-                        flex: 1,
-                        padding: "9px 12px",
-                        borderRadius: 9,
-                        border: "none",
-                        background: "#22c55e",
-                        color: "#052e16",
-                        fontWeight: 700,
-                        fontSize: 13,
-                      }}
-                    >
-                      Simulate Payment Webhook
-                    </button>
-                  )}
-                  {o.status === "ESCROW_LOCKED" && (
-                    <button
-                      disabled={busy}
-                      onClick={() =>
-                        orderAction(o.order_id, "ship", { tracking_number: "SG-TMA-888" })
-                      }
-                      style={{
-                        flex: 1,
-                        padding: "9px 12px",
-                        borderRadius: 9,
-                        border: "none",
-                        background: "var(--tg-accent)",
-                        color: "var(--tg-btn-text)",
-                        fontWeight: 600,
-                        fontSize: 13,
                         display: "flex",
+                        justifyContent: "space-between",
                         alignItems: "center",
-                        justifyContent: "center",
-                        gap: 6,
+                        paddingTop: 10,
+                        borderTop: "1px solid var(--wise-border)",
                       }}
                     >
-                      <Truck size={15} /> Mark Shipped
-                    </button>
-                  )}
-                  {o.status === "SHIPPED" && (
-                    <>
-                      <button
-                        disabled={busy}
-                        onClick={() => orderAction(o.order_id, "confirm-delivery")}
-                        style={{
-                          flex: 1,
-                          padding: "9px 12px",
-                          borderRadius: 9,
-                          border: "none",
-                          background: "#22c55e",
-                          color: "#052e16",
-                          fontWeight: 700,
-                          fontSize: 13,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          gap: 6,
-                        }}
-                      >
-                        <CheckCircle2 size={15} /> Confirm Delivery
-                      </button>
-                      <button
-                        disabled={busy}
-                        onClick={() =>
-                          orderAction(o.order_id, "dispute", {
-                            reason: "Dispute opened from Telegram Mini App",
-                          })
-                        }
-                        style={{
-                          padding: "9px 12px",
-                          borderRadius: 9,
-                          border: "1px solid #ef4444",
-                          background: "transparent",
-                          color: "#fca5a5",
-                          fontWeight: 600,
-                          fontSize: 13,
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 5,
-                        }}
-                      >
-                        <AlertTriangle size={14} /> Dispute
-                      </button>
-                    </>
-                  )}
-                </div>
+                      <div>
+                        <strong style={{ fontSize: 17, letterSpacing: "-0.01em" }}>
+                          {formatMoney(p.price_minor, p.currency)}
+                        </strong>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--wise-muted)",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 4,
+                            marginTop: 2,
+                          }}
+                        >
+                          <Lock size={11} color="var(--wise-lime)" /> Escrow Protected
+                        </div>
+                      </div>
+
+                      {inCartQty > 0 ? (
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <button
+                            onClick={() => updateQty(p.sku, -1)}
+                            style={{
+                              width: 34,
+                              height: 34,
+                              borderRadius: 10,
+                              border: "1px solid var(--wise-border)",
+                              background: "var(--wise-bg)",
+                              color: "var(--wise-text)",
+                              fontSize: 16,
+                              fontWeight: 700,
+                            }}
+                          >
+                            -
+                          </button>
+                          <span style={{ minWidth: 18, textAlign: "center", fontWeight: 700 }}>
+                            {inCartQty}
+                          </span>
+                          <button
+                            disabled={inCartQty >= p.available_stock}
+                            onClick={() => updateQty(p.sku, 1)}
+                            style={{
+                              width: 34,
+                              height: 34,
+                              borderRadius: 10,
+                              border: "none",
+                              background: "var(--wise-lime)",
+                              color: "var(--wise-forest)",
+                              fontSize: 16,
+                              fontWeight: 800,
+                            }}
+                          >
+                            +
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          disabled={p.available_stock <= 0}
+                          onClick={() => addToCart(p)}
+                          style={{
+                            padding: "9px 18px",
+                            borderRadius: 999,
+                            border: "none",
+                            background: p.available_stock > 0 ? "var(--wise-lime)" : "#25332b",
+                            color: p.available_stock > 0 ? "var(--wise-forest)" : "var(--wise-muted)",
+                            fontWeight: 800,
+                            fontSize: 13,
+                          }}
+                        >
+                          {p.available_stock > 0 ? "+ Add" : "Sold Out"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : (
+        /* Orders Tab with Refero-style Timeline & Filters */
+        <div style={{ marginTop: 14 }}>
+          <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+            {(["all", "active", "done"] as const).map((f) => {
+              const active = orderFilter === f;
+              return (
+                <button
+                  key={f}
+                  onClick={() => setOrderFilter(f)}
+                  style={{
+                    padding: "6px 14px",
+                    borderRadius: 999,
+                    border: active ? "1px solid var(--wise-lime)" : "1px solid var(--wise-border)",
+                    background: active ? "var(--wise-forest-soft)" : "var(--wise-card)",
+                    color: active ? "var(--wise-lime)" : "var(--wise-muted)",
+                    fontSize: 12,
+                    fontWeight: 700,
+                    textTransform: "capitalize",
+                  }}
+                >
+                  {f}
+                </button>
+              );
+            })}
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {filteredOrders.length === 0 ? (
+              <div
+                style={{
+                  background: "var(--wise-card)",
+                  border: "1px solid var(--wise-border)",
+                  borderRadius: 16,
+                  padding: 28,
+                  textAlign: "center",
+                  color: "var(--wise-muted)",
+                  fontSize: 14,
+                }}
+              >
+                No orders in this view. Pick an item from the Catalog to place an escrow order.
               </div>
-            ))
-          )}
+            ) : (
+              filteredOrders.map((o) => {
+                const stepIdx = getTimelineIndex(o.status);
+                return (
+                  <div
+                    key={o.order_id}
+                    style={{
+                      background: "var(--wise-card)",
+                      border: "1px solid var(--wise-border)",
+                      borderRadius: 16,
+                      padding: 14,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 12,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <strong style={{ fontSize: 15 }}>{o.order_code}</strong>
+                      <span
+                        style={{
+                          fontSize: 11,
+                          padding: "3px 9px",
+                          borderRadius: 999,
+                          background: "var(--wise-forest-soft)",
+                          color: o.status === "DISPUTED" ? "#f87171" : "var(--wise-lime)",
+                          fontWeight: 700,
+                        }}
+                      >
+                        {o.status}
+                      </span>
+                    </div>
+
+                    <div style={{ fontSize: 13, color: "var(--wise-muted)" }}>
+                      <strong style={{ color: "var(--wise-text)" }}>
+                        {formatMoney(o.total_minor, o.currency)}
+                      </strong>{" "}
+                      • {o.payment_rail.toUpperCase()}
+                      {o.tracking_number ? ` • Track: ${o.tracking_number}` : ""}
+                    </div>
+
+                    {/* 4-Step Visual Escrow Stepper */}
+                    {o.status !== "DISPUTED" && (
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6 }}>
+                        {TIMELINE_STEPS.map((label, idx) => {
+                          const done = idx < stepIdx;
+                          return (
+                            <div key={label} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                              <div
+                                style={{
+                                  height: 4,
+                                  borderRadius: 999,
+                                  background: done ? "var(--wise-lime)" : "var(--wise-border)",
+                                }}
+                              />
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 600,
+                                  color: done ? "var(--wise-lime)" : "var(--wise-muted)",
+                                }}
+                              >
+                                {label}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {o.status === "PENDING_PAYMENT" && (
+                        <button
+                          disabled={busy}
+                          onClick={() => simulateHitPayPayment(o.order_id)}
+                          style={{
+                            flex: 1,
+                            padding: "10px 12px",
+                            borderRadius: 999,
+                            border: "none",
+                            background: "var(--wise-lime)",
+                            color: "var(--wise-forest)",
+                            fontWeight: 800,
+                            fontSize: 13,
+                          }}
+                        >
+                          Simulate Payment Webhook
+                        </button>
+                      )}
+                      {o.status === "ESCROW_LOCKED" && (
+                        <button
+                          disabled={busy}
+                          onClick={() =>
+                            orderAction(o.order_id, "ship", { tracking_number: "SG-WISE-888" })
+                          }
+                          style={{
+                            flex: 1,
+                            padding: "10px 12px",
+                            borderRadius: 999,
+                            border: "none",
+                            background: "var(--wise-lime)",
+                            color: "var(--wise-forest)",
+                            fontWeight: 800,
+                            fontSize: 13,
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: 6,
+                          }}
+                        >
+                          <Truck size={15} /> Mark Shipped
+                        </button>
+                      )}
+                      {o.status === "SHIPPED" && (
+                        <>
+                          <button
+                            disabled={busy}
+                            onClick={() => orderAction(o.order_id, "confirm-delivery")}
+                            style={{
+                              flex: 1,
+                              padding: "10px 12px",
+                              borderRadius: 999,
+                              border: "none",
+                              background: "var(--wise-lime)",
+                              color: "var(--wise-forest)",
+                              fontWeight: 800,
+                              fontSize: 13,
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              gap: 6,
+                            }}
+                          >
+                            <CheckCircle2 size={15} /> Confirm Delivery
+                          </button>
+                          <button
+                            disabled={busy}
+                            onClick={() =>
+                              orderAction(o.order_id, "dispute", {
+                                reason: "Dispute opened from Telegram Mini App",
+                              })
+                            }
+                            style={{
+                              padding: "10px 12px",
+                              borderRadius: 999,
+                              border: "1px solid #ef4444",
+                              background: "transparent",
+                              color: "#fca5a5",
+                              fontWeight: 700,
+                              fontSize: 13,
+                              display: "flex",
+                              alignItems: "center",
+                              gap: 5,
+                            }}
+                          >
+                            <AlertTriangle size={14} /> Dispute
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
         </div>
       )}
 
-      {/* Sticky Bottom Cart Bar (Telegram Mini App Style) */}
+      {/* Sticky Bottom Cart Bar */}
       {tab === "shop" && cartCount > 0 && (
         <div
           style={{
@@ -768,17 +973,17 @@ export default function MarketplacePage() {
             onClick={() => setCartSheetOpen(true)}
             style={{
               width: "100%",
-              padding: "13px 16px",
-              borderRadius: 14,
+              padding: "14px 18px",
+              borderRadius: 999,
               border: "none",
-              background: "var(--tg-accent)",
-              color: "var(--tg-btn-text)",
-              fontWeight: 700,
+              background: "var(--wise-lime)",
+              color: "var(--wise-forest)",
+              fontWeight: 800,
               fontSize: 15,
               display: "flex",
               justifyContent: "space-between",
               alignItems: "center",
-              boxShadow: "0 10px 25px rgba(0,0,0,0.45)",
+              boxShadow: "0 12px 28px rgba(0,0,0,0.55)",
             }}
           >
             <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -790,14 +995,156 @@ export default function MarketplacePage() {
         </div>
       )}
 
-      {/* Slide-Up Checkout Sheet */}
+      {/* Product Detail Bottom Sheet */}
+      {selectedProduct && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.7)",
+            zIndex: 50,
+            display: "flex",
+            justifyContent: "center",
+            alignItems: "flex-end",
+          }}
+          onClick={() => setSelectedProduct(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: "100%",
+              maxWidth: 480,
+              background: "var(--wise-card)",
+              borderTopLeftRadius: 24,
+              borderTopRightRadius: 24,
+              borderTop: "1px solid var(--wise-border)",
+              padding: "20px 18px calc(22px + env(safe-area-inset-bottom))",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span style={{ fontSize: 12, color: "var(--wise-lime)", fontWeight: 700 }}>
+                {getCategory(selectedProduct.sku).toUpperCase()} • {selectedProduct.sku}
+              </span>
+              <button
+                onClick={() => setSelectedProduct(null)}
+                style={{ background: "none", border: "none", color: "var(--wise-muted)" }}
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div style={{ display: "flex", gap: 14, alignItems: "center", marginTop: 14 }}>
+              <div
+                style={{
+                  width: 56,
+                  height: 56,
+                  borderRadius: 16,
+                  background: "var(--wise-forest-soft)",
+                  display: "grid",
+                  placeItems: "center",
+                  flexShrink: 0,
+                }}
+              >
+                <ProductIcon sku={selectedProduct.sku} />
+              </div>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18 }}>{selectedProduct.title}</h2>
+                <div style={{ fontSize: 16, fontWeight: 800, color: "var(--wise-lime)", marginTop: 4 }}>
+                  {formatMoney(selectedProduct.price_minor, selectedProduct.currency)}
+                </div>
+              </div>
+            </div>
+
+            <p style={{ color: "var(--wise-muted)", fontSize: 14, lineHeight: 1.5, marginTop: 14 }}>
+              {selectedProduct.description}
+            </p>
+
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 12,
+                background: "var(--wise-forest-soft)",
+                border: "1px solid rgba(159,232,112,0.2)",
+                fontSize: 12,
+                color: "var(--wise-text)",
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <ShieldCheck size={16} color="var(--wise-lime)" />
+              Funds are held in Xchange Escrow until you confirm delivery.
+            </div>
+
+            <div style={{ display: "flex", gap: 12, marginTop: 18, alignItems: "center" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <button
+                  onClick={() => setDetailQty((q) => Math.max(1, q - 1))}
+                  style={{
+                    width: 38,
+                    height: 38,
+                    borderRadius: 10,
+                    border: "1px solid var(--wise-border)",
+                    background: "var(--wise-bg)",
+                    color: "var(--wise-text)",
+                    fontSize: 17,
+                    fontWeight: 700,
+                  }}
+                >
+                  -
+                </button>
+                <span style={{ minWidth: 20, textAlign: "center", fontWeight: 700 }}>{detailQty}</span>
+                <button
+                  onClick={() =>
+                    setDetailQty((q) => Math.min(selectedProduct.available_stock, q + 1))
+                  }
+                  style={{
+                    width: 38,
+                    height: 38,
+                    borderRadius: 10,
+                    border: "1px solid var(--wise-border)",
+                    background: "var(--wise-bg)",
+                    color: "var(--wise-text)",
+                    fontSize: 17,
+                    fontWeight: 700,
+                  }}
+                >
+                  +
+                </button>
+              </div>
+
+              <button
+                disabled={selectedProduct.available_stock <= 0}
+                onClick={() => {
+                  addToCart(selectedProduct, detailQty);
+                  setSelectedProduct(null);
+                }}
+                style={{
+                  flex: 1,
+                  padding: "13px 16px",
+                  borderRadius: 999,
+                  border: "none",
+                  background: "var(--wise-lime)",
+                  color: "var(--wise-forest)",
+                  fontWeight: 800,
+                  fontSize: 15,
+                }}
+              >
+                Add • {formatMoney(selectedProduct.price_minor * detailQty, selectedProduct.currency)}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Refero-style Express Checkout Sheet */}
       {cartSheetOpen && (
         <div
           style={{
             position: "fixed",
             inset: 0,
-            background: "rgba(0,0,0,0.65)",
-            zIndex: 50,
+            background: "rgba(0,0,0,0.72)",
+            zIndex: 55,
             display: "flex",
             justifyContent: "center",
             alignItems: "flex-end",
@@ -809,31 +1156,24 @@ export default function MarketplacePage() {
             style={{
               width: "100%",
               maxWidth: 480,
-              background: "var(--tg-card)",
-              borderTopLeftRadius: 20,
-              borderTopRightRadius: 20,
-              borderTop: "1px solid var(--tg-border)",
-              padding: "18px 16px calc(20px + env(safe-area-inset-bottom))",
+              background: "var(--wise-card)",
+              borderTopLeftRadius: 24,
+              borderTopRightRadius: 24,
+              borderTop: "1px solid var(--wise-border)",
+              padding: "20px 18px calc(22px + env(safe-area-inset-bottom))",
             }}
           >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: 14,
-              }}
-            >
-              <h2 style={{ margin: 0, fontSize: 17 }}>Checkout</h2>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+              <h2 style={{ margin: 0, fontSize: 18 }}>Express Checkout</h2>
               <button
                 onClick={() => setCartSheetOpen(false)}
-                style={{ background: "none", border: "none", color: "var(--tg-hint)" }}
+                style={{ background: "none", border: "none", color: "var(--wise-muted)" }}
               >
                 <X size={20} />
               </button>
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 10, maxHeight: "35vh", overflowY: "auto" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, maxHeight: "28vh", overflowY: "auto" }}>
               {cartItems.map(({ product, qty }) => (
                 <div
                   key={product.sku}
@@ -843,12 +1183,12 @@ export default function MarketplacePage() {
                     alignItems: "center",
                     fontSize: 14,
                     paddingBottom: 8,
-                    borderBottom: "1px solid var(--tg-border)",
+                    borderBottom: "1px solid var(--wise-border)",
                   }}
                 >
                   <div>
                     <div style={{ fontWeight: 600 }}>{product.title}</div>
-                    <div style={{ fontSize: 12, color: "var(--tg-hint)" }}>
+                    <div style={{ fontSize: 12, color: "var(--wise-muted)" }}>
                       {formatMoney(product.price_minor, product.currency)} × {qty}
                     </div>
                   </div>
@@ -858,10 +1198,10 @@ export default function MarketplacePage() {
                       style={{
                         width: 28,
                         height: 28,
-                        borderRadius: 7,
-                        border: "1px solid var(--tg-border)",
-                        background: "var(--tg-bg)",
-                        color: "var(--tg-text)",
+                        borderRadius: 8,
+                        border: "1px solid var(--wise-border)",
+                        background: "var(--wise-bg)",
+                        color: "var(--wise-text)",
                       }}
                     >
                       -
@@ -872,10 +1212,10 @@ export default function MarketplacePage() {
                       style={{
                         width: 28,
                         height: 28,
-                        borderRadius: 7,
-                        border: "1px solid var(--tg-border)",
-                        background: "var(--tg-bg)",
-                        color: "var(--tg-text)",
+                        borderRadius: 8,
+                        border: "1px solid var(--wise-border)",
+                        background: "var(--wise-bg)",
+                        color: "var(--wise-text)",
                       }}
                     >
                       +
@@ -885,27 +1225,74 @@ export default function MarketplacePage() {
               ))}
             </div>
 
+            {/* Visual Payment Rail Selector */}
             <div style={{ marginTop: 14 }}>
-              <label style={{ display: "block", fontSize: 12, color: "var(--tg-hint)", marginBottom: 6 }}>
-                Payment Rail
-              </label>
-              <select
-                value={paymentRail}
-                onChange={(e) => setPaymentRail(e.target.value as "hitpay" | "stripe" | "ton")}
-                style={{
-                  width: "100%",
-                  padding: "10px 12px",
-                  borderRadius: 10,
-                  border: "1px solid var(--tg-border)",
-                  background: "var(--tg-bg)",
-                  color: "var(--tg-text)",
-                  fontSize: 14,
-                }}
-              >
-                <option value="hitpay">HitPay / PayNow (SGD)</option>
-                <option value="stripe">Stripe Card (SGD)</option>
-                <option value="ton">TON Escrow (Testnet)</option>
-              </select>
+              <div style={{ fontSize: 12, color: "var(--wise-muted)", fontWeight: 600, marginBottom: 8 }}>
+                Choose payment method
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {[
+                  {
+                    id: "hitpay" as const,
+                    title: "HitPay / PayNow",
+                    sub: "Instant SGD QR • 0% escrow fee",
+                    icon: <QrCode size={18} color="var(--wise-lime)" />,
+                  },
+                  {
+                    id: "stripe" as const,
+                    title: "Stripe Card",
+                    sub: "Visa / Mastercard • Instant lock",
+                    icon: <CreditCard size={18} color="var(--wise-lime)" />,
+                  },
+                  {
+                    id: "ton" as const,
+                    title: "TON Escrow",
+                    sub: "On-chain Tact contract • Testnet",
+                    icon: <Wallet size={18} color="var(--wise-lime)" />,
+                  },
+                ].map((rail) => {
+                  const active = paymentRail === rail.id;
+                  return (
+                    <button
+                      key={rail.id}
+                      onClick={() => setPaymentRail(rail.id)}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        padding: "11px 12px",
+                        borderRadius: 12,
+                        border: active ? "1.5px solid var(--wise-lime)" : "1px solid var(--wise-border)",
+                        background: active ? "var(--wise-forest-soft)" : "var(--wise-bg)",
+                        color: "var(--wise-text)",
+                        textAlign: "left",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                        {rail.icon}
+                        <div>
+                          <div style={{ fontSize: 14, fontWeight: 700 }}>{rail.title}</div>
+                          <div style={{ fontSize: 11, color: "var(--wise-muted)" }}>{rail.sub}</div>
+                        </div>
+                      </div>
+                      {active && <Check size={16} color="var(--wise-lime)" strokeWidth={3} />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                fontSize: 12,
+                color: "var(--wise-muted)",
+                marginTop: 14,
+              }}
+            >
+              <span>Escrow protection fee</span>
+              <span style={{ color: "var(--wise-lime)", fontWeight: 700 }}>SGD 0.00</span>
             </div>
 
             <button
@@ -913,18 +1300,33 @@ export default function MarketplacePage() {
               onClick={handleCheckout}
               style={{
                 width: "100%",
-                marginTop: 16,
-                padding: "13px 16px",
-                borderRadius: 12,
+                marginTop: 14,
+                padding: "14px 16px",
+                borderRadius: 999,
                 border: "none",
-                background: "var(--tg-accent)",
-                color: "var(--tg-btn-text)",
-                fontWeight: 700,
+                background: "var(--wise-lime)",
+                color: "var(--wise-forest)",
+                fontWeight: 800,
                 fontSize: 15,
               }}
             >
-              {busy ? "Processing..." : `Pay ${formatMoney(cartTotalMinor, "SGD")}`}
+              {busy ? "Locking Escrow..." : `Pay ${formatMoney(cartTotalMinor, "SGD")}`}
             </button>
+
+            <div
+              style={{
+                marginTop: 10,
+                textAlign: "center",
+                fontSize: 11,
+                color: "var(--wise-muted)",
+                display: "flex",
+                justifyContent: "center",
+                alignItems: "center",
+                gap: 5,
+              }}
+            >
+              <Lock size={11} color="var(--wise-lime)" /> Protected by Xchange Double-Entry Escrow
+            </div>
           </div>
         </div>
       )}
