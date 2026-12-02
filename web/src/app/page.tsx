@@ -119,7 +119,7 @@ export default function MarketplacePage() {
       const res = await fetch(`${API_BASE}/api/v1/products`);
       if (res.ok) setProducts(await res.json());
     } catch {
-      setToast("Cannot reach API at 127.0.0.1:8000");
+      setToast(`Cannot reach API at ${API_BASE}`);
     }
   }, []);
 
