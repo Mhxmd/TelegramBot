@@ -99,6 +99,50 @@ function ProductIcon({ sku }: { sku: string }) {
   return <Sparkles size={22} color="var(--wise-lime)" />;
 }
 
+const PRODUCT_IMAGES: Record<string, string> = {
+  "XCH-KEY-01": "/products/XCH-KEY-01.jpg",
+  "XCH-AUD-02": "/products/XCH-AUD-02.jpg",
+  "XCH-TON-03": "/products/XCH-TON-03.jpg",
+};
+
+function ProductThumb({ sku, title, size = 64 }: { sku: string; title: string; size?: number }) {
+  const src = PRODUCT_IMAGES[sku];
+  if (!src) {
+    return (
+      <div
+        style={{
+          width: size,
+          height: size,
+          borderRadius: 14,
+          background: "var(--wise-forest-soft)",
+          border: "1px solid rgba(159,232,112,0.22)",
+          display: "grid",
+          placeItems: "center",
+          flexShrink: 0,
+        }}
+      >
+        <ProductIcon sku={sku} />
+      </div>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt={title}
+      width={size}
+      height={size}
+      style={{
+        width: size,
+        height: size,
+        borderRadius: 14,
+        objectFit: "cover",
+        border: "1px solid var(--wise-border)",
+        flexShrink: 0,
+      }}
+    />
+  );
+}
+
 const TIMELINE_STEPS = ["Paid", "Escrow", "Shipped", "Released"] as const;
 
 function getTimelineIndex(status: string): number {
@@ -602,20 +646,7 @@ export default function MarketplacePage() {
                     }}
                   >
                     <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
-                      <div
-                        style={{
-                          width: 48,
-                          height: 48,
-                          borderRadius: 12,
-                          background: "var(--wise-forest-soft)",
-                          border: "1px solid rgba(159,232,112,0.22)",
-                          display: "grid",
-                          placeItems: "center",
-                          flexShrink: 0,
-                        }}
-                      >
-                        <ProductIcon sku={p.sku} />
-                      </div>
+                      <ProductThumb sku={p.sku} title={p.title} size={68} />
 
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div
@@ -1034,19 +1065,7 @@ export default function MarketplacePage() {
             </div>
 
             <div style={{ display: "flex", gap: 14, alignItems: "center", marginTop: 14 }}>
-              <div
-                style={{
-                  width: 56,
-                  height: 56,
-                  borderRadius: 16,
-                  background: "var(--wise-forest-soft)",
-                  display: "grid",
-                  placeItems: "center",
-                  flexShrink: 0,
-                }}
-              >
-                <ProductIcon sku={selectedProduct.sku} />
-              </div>
+              <ProductThumb sku={selectedProduct.sku} title={selectedProduct.title} size={76} />
               <div>
                 <h2 style={{ margin: 0, fontSize: 18 }}>{selectedProduct.title}</h2>
                 <div style={{ fontSize: 16, fontWeight: 800, color: "var(--wise-lime)", marginTop: 4 }}>
